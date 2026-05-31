@@ -1,8 +1,8 @@
 //+------------------------------------------------------------------+
-//| WEBHOOK SERVER - v4.3 USER-WISE STORE + BROADCAST (FIX B)
+//| WEBHOOK SERVER - v4.4 USER-WISE STORE + BROADCAST + SL_RAW
 //| TradingView + MT5 EA Integration | Token in Query Parameter
-//| FIXED: Signals are stored per-user_id so multi EA can't steal signals
-//| NEW: 1 TradingView alert can broadcast to multiple user_ids via user_ids[]
+//| NEW: sl_raw field added — TradingView sends {{low}} or {{high}}
+//|      EA calculates final SL using wickPercent + slBuffer inputs
 //+------------------------------------------------------------------+
 
 const express = require('express');
@@ -26,11 +26,11 @@ app.use((req, res, next) => {
     const timestamp = new Date().toISOString();
     console.log("[" + timestamp + "] " + req.method + " " + req.path);
     console.log("  Query: " + JSON.stringify(req.query));
-    console.log("  Body: " + JSON.stringify(req.body).substring(0, 150));
+    console.log("  Body: " + JSON.stringify(req.body).substring(0, 200));
     next();
 });
 
-// Custom error handler - prevent HTML error pages
+// Custom error handler
 app.use((err, req, res, next) => {
     console.log("  ERROR: " + err.message);
     res.status(400).json({
@@ -50,14 +50,13 @@ function emptySignal() {
         action: "",
         id: "",
         price: "",
+        sl_raw: "",       // ✅ NEW: {{low}} for BUY, {{high}} for SELL
         timeframe: "",
         user_id: ""
     };
 }
 
-// ✅ per-user latest signals
-const latest_signal_by_user = Object.create(null); // { "user_Asheen": {...}, "user_Ameen": {...} }
-
+const latest_signal_by_user = Object.create(null);
 const signal_history = [];
 const MAX_HISTORY = 50;
 
@@ -69,6 +68,8 @@ function logSignal(signal_obj) {
         symbol: signal_obj.symbol,
         action: signal_obj.action,
         id: signal_obj.id,
+        price: signal_obj.price,
+        sl_raw: signal_obj.sl_raw,
         user_id: signal_obj.user_id || "",
         receivedAt: new Date().toISOString()
     });
@@ -77,35 +78,31 @@ function logSignal(signal_obj) {
         signal_history.shift();
     }
 
-    console.log("[SIGNAL-STORED] " + signal_obj.action + " | " + signal_obj.symbol + " | ID: " + signal_obj.id + " | USER: " + (signal_obj.user_id || "N/A"));
+    console.log("[SIGNAL-STORED] " + signal_obj.action + " | " + signal_obj.symbol +
+        " | Price: " + signal_obj.price +
+        " | SL_RAW: " + signal_obj.sl_raw +
+        " | ID: " + signal_obj.id +
+        " | USER: " + (signal_obj.user_id || "N/A"));
 }
 
 function validateToken(req) {
-    // Method C: Token from URL query parameter
     const token = req.query.token || "";
     const isValid = token === SECRET_TOKEN;
-
     if (!isValid) {
         console.log("  Token validation FAILED | Received: " + token.substring(0, 10) + "...");
     } else {
         console.log("  Token validation SUCCESS");
     }
-
     return isValid;
 }
 
 function sanitize(str) {
-    if (typeof str === 'string') {
-        return str.trim().toUpperCase();
-    }
+    if (typeof str === 'string') return str.trim().toUpperCase();
     return "";
 }
 
-// ✅ user_id sanitize (DON'T uppercase because "user_Asheen" case matters)
 function sanitizeUserId(str) {
-    if (typeof str === 'string') {
-        return str.trim();
-    }
+    if (typeof str === 'string') return str.trim();
     return "";
 }
 
@@ -114,26 +111,38 @@ function generateSignalId() {
 }
 
 function hasPendingAnyUser() {
-    return Object.keys(latest_signal_by_user).some(uid => latest_signal_by_user[uid] && latest_signal_by_user[uid].signal !== 0);
+    return Object.keys(latest_signal_by_user).some(uid =>
+        latest_signal_by_user[uid] && latest_signal_by_user[uid].signal !== 0);
 }
 
 function getPendingUsers() {
-    return Object.keys(latest_signal_by_user).filter(uid => latest_signal_by_user[uid] && latest_signal_by_user[uid].signal !== 0);
+    return Object.keys(latest_signal_by_user).filter(uid =>
+        latest_signal_by_user[uid] && latest_signal_by_user[uid].signal !== 0);
 }
 
-// ==================== MAIN GET ENDPOINT (METHOD C) ====================
+// ==================== HELPER: Build signal response ====================
 
-/**
- * GET /get_signal
- * MT5 EA retrieves signals using:
- * /get_signal?token=YOUR_TOKEN&user_id=user_Asheen
- */
+function buildSignalResponse(signal_to_send) {
+    return {
+        status: "ok",
+        signal: signal_to_send.signal,
+        symbol: signal_to_send.symbol,
+        action: signal_to_send.action,
+        timestamp: signal_to_send.timestamp,
+        id: signal_to_send.id,
+        price: signal_to_send.price,
+        sl_raw: signal_to_send.sl_raw,       // ✅ EA uses this to calculate final SL
+        timeframe: signal_to_send.timeframe,
+        user_id: signal_to_send.user_id
+    };
+}
+
+// ==================== GET /get_signal ====================
+
 app.get("/get_signal", (req, res) => {
-    console.log("  GET /get_signal endpoint called (METHOD C)");
+    console.log("  GET /get_signal endpoint called");
 
-    // Validate token from URL query parameter
     if (!validateToken(req)) {
-        console.log("  REJECTING request - invalid token");
         return res.status(401).json({
             status: "unauthorized",
             message: "Invalid or missing token in URL",
@@ -142,16 +151,9 @@ app.get("/get_signal", (req, res) => {
         });
     }
 
-    // ✅ REQUIRED: user_id for multi-user safety
     const requested_user_id = sanitizeUserId(req.query.user_id || "");
     if (!requested_user_id) {
-        console.log("  Missing user_id in query - returning no_signal (safe)");
-        return res.status(200).json({
-            status: "no_signal",
-            signal: 0,
-            symbol: "",
-            id: ""
-        });
+        return res.status(200).json({ status: "no_signal", signal: 0, symbol: "", id: "" });
     }
 
     if (!latest_signal_by_user[requested_user_id]) {
@@ -159,83 +161,41 @@ app.get("/get_signal", (req, res) => {
     }
 
     const bucket = latest_signal_by_user[requested_user_id];
-
-    console.log("  Token accepted - checking for pending signals for USER: " + requested_user_id);
+    console.log("  Checking signals for USER: " + requested_user_id);
 
     if (bucket.signal !== 0) {
         const signal_to_send = { ...bucket };
-
-        console.log("  SIGNAL FOUND - Sending: " + signal_to_send.action + " " + signal_to_send.symbol + " | USER: " + requested_user_id);
-        console.log("  Resetting ONLY this user's signal to prevent duplicates");
-
-        // ✅ Reset only this user's signal after retrieval
         latest_signal_by_user[requested_user_id] = emptySignal();
 
-        return res.status(200).json({
-            status: "ok",
-            signal: signal_to_send.signal,
-            symbol: signal_to_send.symbol,
-            action: signal_to_send.action,
-            timestamp: signal_to_send.timestamp,
-            id: signal_to_send.id,
-            price: signal_to_send.price,
-            timeframe: signal_to_send.timeframe,
-            user_id: signal_to_send.user_id
-        });
+        console.log("  SIGNAL FOUND: " + signal_to_send.action + " " + signal_to_send.symbol +
+            " | Price: " + signal_to_send.price +
+            " | SL_RAW: " + signal_to_send.sl_raw);
+
+        return res.status(200).json(buildSignalResponse(signal_to_send));
     }
 
-    console.log("  No signal available for this user - responding with no_signal");
-    return res.status(200).json({
-        status: "no_signal",
-        signal: 0,
-        symbol: "",
-        id: ""
-    });
+    return res.status(200).json({ status: "no_signal", signal: 0, symbol: "", id: "" });
 });
 
-// ==================== POST WEBHOOK ENDPOINT (FOR TRADINGVIEW) ====================
+// ==================== POST /webhook ====================
 
-/**
- * POST /webhook
- * TradingView sends alerts here
- * Single user (old):
- * {"event":"ALERT","symbol":"XAUUSD","action":"BUY","token":"YOUR_TOKEN","user_id":"user_Asheen"}
- *
- * Multi-user broadcast (new):
- * {"event":"ALERT","symbol":"XAUUSD","action":"BUY","token":"YOUR_TOKEN","user_ids":["user_Asheen","user_Sofia"]}
- */
 app.post("/webhook", (req, res) => {
     console.log("  POST /webhook endpoint called");
 
     const body = req.body || {};
-    const rawEvent = body.event || "";
-    const event_type = sanitize(rawEvent);
-
+    const event_type = sanitize(body.event || "");
     console.log("  Event type: " + event_type);
 
     // ========== GET_SIGNAL via POST ==========
     if (event_type === "GET_SIGNAL") {
-        console.log("  GET_SIGNAL event (POST method)");
-
-        // Validate token from body
         const token = body.token || "";
         if (token !== SECRET_TOKEN) {
-            console.log("  Token validation FAILED");
-            return res.status(401).json({
-                status: "unauthorized",
-                message: "Invalid token"
-            });
+            return res.status(401).json({ status: "unauthorized", message: "Invalid token" });
         }
 
-        // ✅ Required for multi-user safety
         const requested_user_id = sanitizeUserId(body.user_id || "");
         if (!requested_user_id) {
-            console.log("  Missing user_id in POST GET_SIGNAL - returning no_signal");
-            return res.status(200).json({
-                status: "no_signal",
-                signal: 0,
-                id: ""
-            });
+            return res.status(200).json({ status: "no_signal", signal: 0, id: "" });
         }
 
         if (!latest_signal_by_user[requested_user_id]) {
@@ -246,92 +206,58 @@ app.post("/webhook", (req, res) => {
 
         if (bucket.signal !== 0) {
             const signal_to_send = { ...bucket };
-
-            console.log("  SIGNAL SENT: " + signal_to_send.action + " " + signal_to_send.symbol + " | USER: " + requested_user_id);
-
-            // ✅ consume only this user's signal
             latest_signal_by_user[requested_user_id] = emptySignal();
-
-            return res.status(200).json({
-                status: "ok",
-                signal: signal_to_send.signal,
-                symbol: signal_to_send.symbol,
-                action: signal_to_send.action,
-                timestamp: signal_to_send.timestamp,
-                id: signal_to_send.id,
-                user_id: signal_to_send.user_id
-            });
+            console.log("  SIGNAL SENT (POST): " + signal_to_send.action + " | USER: " + requested_user_id);
+            return res.status(200).json(buildSignalResponse(signal_to_send));
         }
 
-        console.log("  No signal available for this user");
-        return res.status(200).json({
-            status: "no_signal",
-            signal: 0,
-            id: ""
-        });
+        return res.status(200).json({ status: "no_signal", signal: 0, id: "" });
     }
 
     // ========== ALERT from TradingView ==========
     if (event_type === "ALERT") {
-        console.log("  ALERT event from TradingView");
-
-        // Validate token from body
         const token = body.token || "";
         if (token !== SECRET_TOKEN) {
-            console.log("  Token validation FAILED");
-            return res.status(401).json({
-                status: "unauthorized",
-                message: "Invalid token"
-            });
+            return res.status(401).json({ status: "unauthorized", message: "Invalid token" });
         }
 
-        const symbol = sanitize(body.symbol || "");
-        const action = sanitize(body.action || body.signal || "");
-        const price = body.price || "";
+        const symbol    = sanitize(body.symbol || "");
+        const action    = sanitize(body.action || body.signal || "");
+        const price     = body.price     || "";
+        const sl_raw    = body.sl_raw    || "";    // ✅ NEW: {{low}} or {{high}} from TradingView
         const timeframe = body.timeframe || "";
 
-        // Validate symbol
         if (!symbol) {
-            console.log("  Missing symbol");
-            return res.status(400).json({
-                status: "bad_request",
-                message: "Symbol is required"
-            });
+            return res.status(400).json({ status: "bad_request", message: "Symbol is required" });
         }
 
-        // Validate action
         if (action !== "BUY" && action !== "SELL") {
-            console.log("  Invalid action: " + action);
-            return res.status(400).json({
-                status: "bad_request",
-                message: "Action must be BUY or SELL"
-            });
+            return res.status(400).json({ status: "bad_request", message: "Action must be BUY or SELL" });
         }
 
-        // ✅ NEW: Resolve targets (multi-user broadcast supported)
-        let targets = [];
+        // ✅ Log warning if sl_raw missing
+        if (!sl_raw) {
+            console.log("  ⚠️  WARNING: sl_raw is empty! BUY alert should send {{low}}, SELL should send {{high}}");
+        } else {
+            console.log("  ✅ sl_raw received: " + sl_raw + " (" + action + " → " + (action === "BUY" ? "{{low}}" : "{{high}}") + ")");
+        }
 
-        // 1) New format: user_ids[]
+        // Resolve targets
+        let targets = [];
         if (Array.isArray(body.user_ids) && body.user_ids.length > 0) {
             targets = body.user_ids.map(sanitizeUserId).filter(Boolean);
         }
-
-        // 2) Backward compatible: single user_id
         if (targets.length === 0) {
             const single = sanitizeUserId(body.user_id || "");
             if (single) targets = [single];
         }
-
-        // Validate targets
         if (targets.length === 0) {
-            console.log("  Missing user_id / user_ids");
             return res.status(400).json({
                 status: "bad_request",
-                message: "user_id is required (old) OR user_ids[] is required (broadcast)"
+                message: "user_id or user_ids[] is required"
             });
         }
 
-        // Store signal per-user (broadcast)
         const numeric_signal = action === "BUY" ? 1 : -1;
         const signal_id = generateSignalId();
 
@@ -341,22 +267,24 @@ app.post("/webhook", (req, res) => {
                 symbol: symbol,
                 action: action,
                 timestamp: new Date().toISOString(),
-                id: signal_id, // same id for all targets
+                id: signal_id,
                 price: price,
+                sl_raw: sl_raw,       // ✅ stored per user
                 timeframe: timeframe,
                 user_id: uid
             };
 
             logSignal(latest_signal_by_user[uid]);
-            console.log("  ALERT STORED (BROADCAST): " + action + " " + symbol + " | USER: " + uid + " at " + price + " (" + timeframe + ")");
         });
 
         return res.status(200).json({
             status: "ok",
-            message: "Alert received and stored (broadcast)",
+            message: "Alert received and stored",
             signal: numeric_signal,
             id: signal_id,
             symbol: symbol,
+            price: price,
+            sl_raw: sl_raw,
             targets: targets,
             timestamp: new Date().toISOString()
         });
@@ -364,15 +292,9 @@ app.post("/webhook", (req, res) => {
 
     // ========== PING ==========
     if (event_type === "PING") {
-        console.log("  PING received");
-        return res.status(200).json({
-            status: "pong",
-            timestamp: new Date().toISOString()
-        });
+        return res.status(200).json({ status: "pong", timestamp: new Date().toISOString() });
     }
 
-    // ========== Unknown ==========
-    console.log("  Unknown event: " + event_type);
     return res.status(200).json({
         status: "ignored",
         message: "Unknown event: " + event_type,
@@ -381,29 +303,16 @@ app.post("/webhook", (req, res) => {
     });
 });
 
-// ==================== ALTERNATIVE ENDPOINTS ====================
+// ==================== GET /signal (compatibility) ====================
 
-/**
- * GET /signal?token=TOKEN&user_id=user_Asheen
- * (kept for compatibility)
- */
 app.get("/signal", (req, res) => {
-    console.log("  GET /signal endpoint called");
-
     if (!validateToken(req)) {
-        return res.status(401).json({
-            status: "unauthorized",
-            message: "Invalid or missing token"
-        });
+        return res.status(401).json({ status: "unauthorized", message: "Invalid or missing token" });
     }
 
     const requested_user_id = sanitizeUserId(req.query.user_id || "");
     if (!requested_user_id) {
-        return res.status(200).json({
-            status: "no_signal",
-            signal: 0,
-            id: ""
-        });
+        return res.status(200).json({ status: "no_signal", signal: 0, id: "" });
     }
 
     if (!latest_signal_by_user[requested_user_id]) {
@@ -414,28 +323,11 @@ app.get("/signal", (req, res) => {
 
     if (bucket.signal !== 0) {
         const signal_to_send = { ...bucket };
-
         latest_signal_by_user[requested_user_id] = emptySignal();
-        console.log("  Signal sent: " + signal_to_send.action + " | USER: " + requested_user_id);
-
-        return res.status(200).json({
-            status: "ok",
-            signal: signal_to_send.signal,
-            symbol: signal_to_send.symbol,
-            action: signal_to_send.action,
-            timestamp: signal_to_send.timestamp,
-            id: signal_to_send.id,
-            price: signal_to_send.price,
-            timeframe: signal_to_send.timeframe,
-            user_id: signal_to_send.user_id
-        });
+        return res.status(200).json(buildSignalResponse(signal_to_send));
     }
 
-    return res.status(200).json({
-        status: "no_signal",
-        signal: 0,
-        id: ""
-    });
+    return res.status(200).json({ status: "no_signal", signal: 0, id: "" });
 });
 
 // ==================== STATUS ENDPOINTS ====================
@@ -450,10 +342,7 @@ app.get("/health", (req, res) => {
 });
 
 app.get("/status", (req, res) => {
-    const recentHistory = signal_history.length > 10
-        ? signal_history.slice(-10)
-        : signal_history;
-
+    const recentHistory = signal_history.slice(-10);
     res.status(200).json({
         status: "running",
         uptime: process.uptime(),
@@ -462,30 +351,26 @@ app.get("/status", (req, res) => {
         latest_signal_by_user: latest_signal_by_user,
         recent_history: recentHistory,
         total_signals_processed: signal_history.length,
-        server_version: "4.3-userwise-broadcast"
+        server_version: "4.4-sl-raw"
     });
 });
 
 app.get("/", (req, res) => {
     const hasSSL = fs.existsSync(SSL_CERT_PATH) && fs.existsSync(SSL_KEY_PATH);
-
     res.status(200).json({
         status: "running",
-        version: "4.3-userwise-broadcast",
-        method: "C - Token in URL Query Parameter (User-wise store + Broadcast)",
+        version: "4.4-sl-raw",
         protocol: hasSSL ? "HTTPS" : "HTTP",
         endpoints: {
-            "GET /get_signal?token=TOKEN&user_id=user_Asheen": "Primary MT5 signal endpoint (User-wise)",
-            "GET /signal?token=TOKEN&user_id=user_Asheen": "Alternative signal endpoint (User-wise)",
-            "POST /webhook": "TradingView alerts (token in body) | supports user_id or user_ids[]",
+            "GET /get_signal?token=TOKEN&user_id=user_Asheen": "Primary MT5 signal endpoint",
+            "GET /signal?token=TOKEN&user_id=user_Asheen": "Alternative signal endpoint",
+            "POST /webhook": "TradingView alerts",
             "GET /health": "Health check",
-            "GET /status": "Detailed status",
-            "GET /": "This page"
+            "GET /status": "Detailed status"
         },
-        usage: {
-            "MT5 EA Call": "GET /get_signal?token=YOUR_TOKEN&user_id=user_Asheen",
-            "TradingView Webhook (single)": "POST /webhook with body containing token + user_id",
-            "TradingView Webhook (broadcast)": "POST /webhook with body containing token + user_ids[]"
+        tradingview_alert_format: {
+            BUY:  { event: "ALERT", symbol: "XAUUSD", action: "BUY",  price: "{{open}}", sl_raw: "{{low}}",  timeframe: "{{interval}}", user_ids: ["user_Asheen3", "user_Asheen4"], token: "YOUR_TOKEN" },
+            SELL: { event: "ALERT", symbol: "XAUUSD", action: "SELL", price: "{{open}}", sl_raw: "{{high}}", timeframe: "{{interval}}", user_ids: ["user_Asheen3", "user_Asheen4"], token: "YOUR_TOKEN" }
         },
         pending_signal: hasPendingAnyUser(),
         timestamp: new Date().toISOString()
@@ -494,37 +379,24 @@ app.get("/", (req, res) => {
 
 // ==================== 404 HANDLER ====================
 app.use((req, res) => {
-    console.log("  404 Not Found: " + req.method + " " + req.path);
     res.status(404).json({
         status: "not_found",
         message: req.method + " " + req.path + " not found",
-        available_endpoints: [
-            "GET /get_signal?token=TOKEN&user_id=user_Asheen",
-            "GET /signal?token=TOKEN&user_id=user_Asheen",
-            "POST /webhook",
-            "GET /health",
-            "GET /status",
-            "GET /"
-        ],
         timestamp: new Date().toISOString()
     });
 });
 
 // ==================== HEARTBEAT ====================
 setInterval(() => {
-    const timestamp = new Date().toISOString();
     const pending_users = getPendingUsers();
-    console.log("[HEARTBEAT] " + timestamp + " | Pending Users: " + pending_users.length + (pending_users.length ? " => " + pending_users.join(",") : ""));
+    console.log("[HEARTBEAT] " + new Date().toISOString() +
+        " | Pending Users: " + pending_users.length +
+        (pending_users.length ? " => " + pending_users.join(",") : ""));
 }, 30000);
 
 // ==================== ERROR HANDLING ====================
-process.on('uncaughtException', (err) => {
-    console.error("UNCAUGHT EXCEPTION: " + err.message);
-});
-
-process.on('unhandledRejection', (reason) => {
-    console.error("UNHANDLED REJECTION: " + reason);
-});
+process.on('uncaughtException',  (err)    => { console.error("UNCAUGHT EXCEPTION: "  + err.message); });
+process.on('unhandledRejection', (reason) => { console.error("UNHANDLED REJECTION: " + reason); });
 
 // ==================== SERVER STARTUP ====================
 function startServer() {
@@ -533,32 +405,11 @@ function startServer() {
     if (hasSSL) {
         try {
             const options = {
-                key: fs.readFileSync(SSL_KEY_PATH),
+                key:  fs.readFileSync(SSL_KEY_PATH),
                 cert: fs.readFileSync(SSL_CERT_PATH)
             };
-
             https.createServer(options, app).listen(PORT, HOST, () => {
-                const sep = "=========================================================================";
-                console.log("");
-                console.log(sep);
-                console.log("WEBHOOK SERVER v4.3 USER-WISE + BROADCAST (Token in URL)");
-                console.log(sep);
-                console.log("Protocol:     HTTPS (Secure)");
-                console.log("Host:         " + HOST);
-                console.log("Port:         " + PORT);
-                console.log("");
-                console.log("PRIMARY ENDPOINT (MT5):");
-                console.log("  https://webhook-relay-zip.onrender.com/get_signal?token=YOUR_TOKEN&user_id=user_Asheen");
-                console.log("");
-                console.log("TRADINGVIEW ENDPOINT:");
-                console.log("  POST https://webhook-relay-zip.onrender.com/webhook");
-                console.log("  Body (single):    {\"event\":\"ALERT\",\"symbol\":\"XAUUSD\",\"action\":\"BUY\",\"token\":\"...\",\"user_id\":\"user_Asheen\"}");
-                console.log("  Body (broadcast): {\"event\":\"ALERT\",\"symbol\":\"XAUUSD\",\"action\":\"BUY\",\"token\":\"...\",\"user_ids\":[\"user_Asheen\",\"user_Sofia\"]}");
-                console.log("");
-                console.log("Token (first 25 chars): " + SECRET_TOKEN.substring(0, 25) + "...");
-                console.log(sep);
-                console.log("Ready for MT5 EA and TradingView signals (multi-user safe + broadcast)");
-                console.log("");
+                printBanner("HTTPS");
             });
         } catch (err) {
             console.error("SSL Error: " + err.message);
@@ -571,23 +422,24 @@ function startServer() {
 
 function startHTTP() {
     app.listen(PORT, HOST, () => {
-        const sep = "=========================================================================";
-        console.log("");
-        console.log(sep);
-        console.log("WEBHOOK SERVER v4.3 USER-WISE + BROADCAST (Token in URL)");
-        console.log(sep);
-        console.log("Protocol:     HTTP (Development)");
-        console.log("Host:         " + HOST);
-        console.log("Port:         " + PORT);
-        console.log("");
-        console.log("ENDPOINT:");
-        console.log("  http://localhost:" + PORT + "/get_signal?token=YOUR_TOKEN&user_id=user_Asheen");
-        console.log("");
-        console.log("Note: For production, add cert.pem and key.pem");
-        console.log(sep);
-        console.log("Ready for signals (multi-user safe + broadcast)");
-        console.log("");
+        printBanner("HTTP");
     });
+}
+
+function printBanner(protocol) {
+    const sep = "=========================================================================";
+    console.log("\n" + sep);
+    console.log("WEBHOOK SERVER v4.4 — SL_RAW SUPPORT (User-wise + Broadcast)");
+    console.log(sep);
+    console.log("Protocol : " + protocol);
+    console.log("Port     : " + PORT);
+    console.log("");
+    console.log("TradingView BUY alert  → sl_raw = {{low}}");
+    console.log("TradingView SELL alert → sl_raw = {{high}}");
+    console.log("EA calculates final SL using wickPercent + slBuffer inputs");
+    console.log("");
+    console.log("Token (first 25): " + SECRET_TOKEN.substring(0, 25) + "...");
+    console.log(sep + "\n");
 }
 
 startServer();
