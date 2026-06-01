@@ -1,8 +1,10 @@
 //+------------------------------------------------------------------+
-//| WEBHOOK SERVER - v4.4 USER-WISE STORE + BROADCAST + SL_RAW
+//| WEBHOOK SERVER - v4.5 QUEUE-BASED + SL_RAW
 //| TradingView + MT5 EA Integration | Token in Query Parameter
-//| NEW: sl_raw field added — TradingView sends {{low}} or {{high}}
-//|      EA calculates final SL using wickPercent + slBuffer inputs
+//| FIX v4.5: Signal QUEUE per user — multiple alerts same second pe
+//|           koi signal miss/overwrite nahi hoga
+//| PRESERVED: sl_raw field — TradingView sends {{low}} or {{high}}
+//|            EA calculates final SL using wickPercent + slBuffer inputs
 //+------------------------------------------------------------------+
 
 const express = require('express');
@@ -40,27 +42,24 @@ app.use((err, req, res, next) => {
     });
 });
 
-// ==================== SIGNAL STORAGE (PER USER) ====================
+// ==================== SIGNAL STORAGE (QUEUE PER USER) ====================
+// ✅ FIX v4.5: Array (queue) per user instead of single object
+// Multiple alerts same second pe aayein toh koi signal overwrite nahi hoga
+// EA FIFO order mein signals consume karega
 
-function emptySignal() {
-    return {
-        signal: 0,
-        symbol: "",
-        timestamp: null,
-        action: "",
-        id: "",
-        price: "",
-        sl_raw: "",       // ✅ NEW: {{low}} for BUY, {{high}} for SELL
-        timeframe: "",
-        user_id: ""
-    };
-}
-
-const latest_signal_by_user = Object.create(null);
+const signal_queue_by_user = Object.create(null); // { "user_Asheen1": [signal1, signal2, ...] }
 const signal_history = [];
 const MAX_HISTORY = 50;
+const MAX_QUEUE_PER_USER = 20; // safety cap
 
 // ==================== UTILITY FUNCTIONS ====================
+
+function getOrCreateQueue(user_id) {
+    if (!signal_queue_by_user[user_id]) {
+        signal_queue_by_user[user_id] = [];
+    }
+    return signal_queue_by_user[user_id];
+}
 
 function logSignal(signal_obj) {
     signal_history.push({
@@ -78,7 +77,7 @@ function logSignal(signal_obj) {
         signal_history.shift();
     }
 
-    console.log("[SIGNAL-STORED] " + signal_obj.action + " | " + signal_obj.symbol +
+    console.log("[SIGNAL-QUEUED] " + signal_obj.action + " | " + signal_obj.symbol +
         " | Price: " + signal_obj.price +
         " | SL_RAW: " + signal_obj.sl_raw +
         " | ID: " + signal_obj.id +
@@ -107,22 +106,31 @@ function sanitizeUserId(str) {
 }
 
 function generateSignalId() {
-    return Date.now() + "_" + Math.random().toString(36).substr(2, 9);
+    // ✅ FIX v4.5: hrtime use karo for truly unique IDs even at same millisecond
+    return Date.now() + "_" + process.hrtime.bigint().toString().slice(-9) + "_" + Math.random().toString(36).substr(2, 6);
 }
 
 function hasPendingAnyUser() {
-    return Object.keys(latest_signal_by_user).some(uid =>
-        latest_signal_by_user[uid] && latest_signal_by_user[uid].signal !== 0);
+    return Object.keys(signal_queue_by_user).some(uid =>
+        signal_queue_by_user[uid] && signal_queue_by_user[uid].length > 0);
 }
 
 function getPendingUsers() {
-    return Object.keys(latest_signal_by_user).filter(uid =>
-        latest_signal_by_user[uid] && latest_signal_by_user[uid].signal !== 0);
+    return Object.keys(signal_queue_by_user).filter(uid =>
+        signal_queue_by_user[uid] && signal_queue_by_user[uid].length > 0);
+}
+
+function getQueueSummary() {
+    const summary = {};
+    for (const uid of Object.keys(signal_queue_by_user)) {
+        summary[uid] = signal_queue_by_user[uid].length;
+    }
+    return summary;
 }
 
 // ==================== HELPER: Build signal response ====================
 
-function buildSignalResponse(signal_to_send) {
+function buildSignalResponse(signal_to_send, queue_remaining) {
     return {
         status: "ok",
         signal: signal_to_send.signal,
@@ -133,7 +141,8 @@ function buildSignalResponse(signal_to_send) {
         price: signal_to_send.price,
         sl_raw: signal_to_send.sl_raw,       // ✅ EA uses this to calculate final SL
         timeframe: signal_to_send.timeframe,
-        user_id: signal_to_send.user_id
+        user_id: signal_to_send.user_id,
+        queue_remaining: queue_remaining      // ✅ EA dekh sakta hai kitne aur signals hain
     };
 }
 
@@ -156,22 +165,18 @@ app.get("/get_signal", (req, res) => {
         return res.status(200).json({ status: "no_signal", signal: 0, symbol: "", id: "" });
     }
 
-    if (!latest_signal_by_user[requested_user_id]) {
-        latest_signal_by_user[requested_user_id] = emptySignal();
-    }
+    const queue = getOrCreateQueue(requested_user_id);
+    console.log("  Checking queue for USER: " + requested_user_id + " | Queue size: " + queue.length);
 
-    const bucket = latest_signal_by_user[requested_user_id];
-    console.log("  Checking signals for USER: " + requested_user_id);
-
-    if (bucket.signal !== 0) {
-        const signal_to_send = { ...bucket };
-        latest_signal_by_user[requested_user_id] = emptySignal();
+    if (queue.length > 0) {
+        const signal_to_send = queue.shift(); // ✅ FIFO
 
         console.log("  SIGNAL FOUND: " + signal_to_send.action + " " + signal_to_send.symbol +
             " | Price: " + signal_to_send.price +
-            " | SL_RAW: " + signal_to_send.sl_raw);
+            " | SL_RAW: " + signal_to_send.sl_raw +
+            " | Remaining: " + queue.length);
 
-        return res.status(200).json(buildSignalResponse(signal_to_send));
+        return res.status(200).json(buildSignalResponse(signal_to_send, queue.length));
     }
 
     return res.status(200).json({ status: "no_signal", signal: 0, symbol: "", id: "" });
@@ -198,17 +203,12 @@ app.post("/webhook", (req, res) => {
             return res.status(200).json({ status: "no_signal", signal: 0, id: "" });
         }
 
-        if (!latest_signal_by_user[requested_user_id]) {
-            latest_signal_by_user[requested_user_id] = emptySignal();
-        }
+        const queue = getOrCreateQueue(requested_user_id);
 
-        const bucket = latest_signal_by_user[requested_user_id];
-
-        if (bucket.signal !== 0) {
-            const signal_to_send = { ...bucket };
-            latest_signal_by_user[requested_user_id] = emptySignal();
-            console.log("  SIGNAL SENT (POST): " + signal_to_send.action + " | USER: " + requested_user_id);
-            return res.status(200).json(buildSignalResponse(signal_to_send));
+        if (queue.length > 0) {
+            const signal_to_send = queue.shift(); // ✅ FIFO
+            console.log("  SIGNAL SENT (POST): " + signal_to_send.action + " | USER: " + requested_user_id + " | Remaining: " + queue.length);
+            return res.status(200).json(buildSignalResponse(signal_to_send, queue.length));
         }
 
         return res.status(200).json({ status: "no_signal", signal: 0, id: "" });
@@ -224,7 +224,7 @@ app.post("/webhook", (req, res) => {
         const symbol    = sanitize(body.symbol || "");
         const action    = sanitize(body.action || body.signal || "");
         const price     = body.price     || "";
-        const sl_raw    = body.sl_raw    || "";    // ✅ NEW: {{low}} or {{high}} from TradingView
+        const sl_raw    = body.sl_raw    || "";    // ✅ {{low}} or {{high}} from TradingView
         const timeframe = body.timeframe || "";
 
         if (!symbol) {
@@ -259,10 +259,23 @@ app.post("/webhook", (req, res) => {
         }
 
         const numeric_signal = action === "BUY" ? 1 : -1;
-        const signal_id = generateSignalId();
+
+        // ✅ FIX v4.5: Push to queue (not overwrite) + per-user unique ID
+        const queued_targets = [];
+        const skipped_targets = [];
 
         targets.forEach((uid) => {
-            latest_signal_by_user[uid] = {
+            const queue = getOrCreateQueue(uid);
+
+            if (queue.length >= MAX_QUEUE_PER_USER) {
+                console.log("  QUEUE FULL for USER: " + uid + " - skipping");
+                skipped_targets.push(uid);
+                return;
+            }
+
+            const signal_id = generateSignalId(); // ✅ har user ke liye alag unique ID
+
+            const new_signal = {
                 signal: numeric_signal,
                 symbol: symbol,
                 action: action,
@@ -274,18 +287,22 @@ app.post("/webhook", (req, res) => {
                 user_id: uid
             };
 
-            logSignal(latest_signal_by_user[uid]);
+            queue.push(new_signal);
+            queued_targets.push(uid);
+
+            logSignal(new_signal);
+            console.log("  SIGNAL QUEUED: " + action + " " + symbol + " | USER: " + uid + " | Queue size now: " + queue.length);
         });
 
         return res.status(200).json({
             status: "ok",
-            message: "Alert received and stored",
+            message: "Alert received and queued",
             signal: numeric_signal,
-            id: signal_id,
             symbol: symbol,
             price: price,
             sl_raw: sl_raw,
-            targets: targets,
+            queued_targets: queued_targets,
+            skipped_targets: skipped_targets,
             timestamp: new Date().toISOString()
         });
     }
@@ -315,16 +332,12 @@ app.get("/signal", (req, res) => {
         return res.status(200).json({ status: "no_signal", signal: 0, id: "" });
     }
 
-    if (!latest_signal_by_user[requested_user_id]) {
-        latest_signal_by_user[requested_user_id] = emptySignal();
-    }
+    const queue = getOrCreateQueue(requested_user_id);
 
-    const bucket = latest_signal_by_user[requested_user_id];
-
-    if (bucket.signal !== 0) {
-        const signal_to_send = { ...bucket };
-        latest_signal_by_user[requested_user_id] = emptySignal();
-        return res.status(200).json(buildSignalResponse(signal_to_send));
+    if (queue.length > 0) {
+        const signal_to_send = queue.shift(); // ✅ FIFO
+        console.log("  Signal sent: " + signal_to_send.action + " | USER: " + requested_user_id + " | Remaining: " + queue.length);
+        return res.status(200).json(buildSignalResponse(signal_to_send, queue.length));
     }
 
     return res.status(200).json({ status: "no_signal", signal: 0, id: "" });
@@ -337,7 +350,8 @@ app.get("/health", (req, res) => {
         status: "healthy",
         uptime: process.uptime(),
         timestamp: new Date().toISOString(),
-        pending_signal: hasPendingAnyUser()
+        pending_users: getPendingUsers().length,
+        queue_summary: getQueueSummary()
     });
 });
 
@@ -348,10 +362,11 @@ app.get("/status", (req, res) => {
         uptime: process.uptime(),
         timestamp: new Date().toISOString(),
         pending_users: getPendingUsers(),
-        latest_signal_by_user: latest_signal_by_user,
+        queue_summary: getQueueSummary(),
+        signal_queue_by_user: signal_queue_by_user,
         recent_history: recentHistory,
         total_signals_processed: signal_history.length,
-        server_version: "4.4-sl-raw"
+        server_version: "4.5-queue-sl-raw"
     });
 });
 
@@ -359,7 +374,7 @@ app.get("/", (req, res) => {
     const hasSSL = fs.existsSync(SSL_CERT_PATH) && fs.existsSync(SSL_KEY_PATH);
     res.status(200).json({
         status: "running",
-        version: "4.4-sl-raw",
+        version: "4.5-queue-sl-raw",
         protocol: hasSSL ? "HTTPS" : "HTTP",
         endpoints: {
             "GET /get_signal?token=TOKEN&user_id=user_Asheen": "Primary MT5 signal endpoint",
@@ -372,7 +387,8 @@ app.get("/", (req, res) => {
             BUY:  { event: "ALERT", symbol: "XAUUSD", action: "BUY",  price: "{{open}}", sl_raw: "{{low}}",  timeframe: "{{interval}}", user_ids: ["user_Asheen3", "user_Asheen4"], token: "YOUR_TOKEN" },
             SELL: { event: "ALERT", symbol: "XAUUSD", action: "SELL", price: "{{open}}", sl_raw: "{{high}}", timeframe: "{{interval}}", user_ids: ["user_Asheen3", "user_Asheen4"], token: "YOUR_TOKEN" }
         },
-        pending_signal: hasPendingAnyUser(),
+        pending_users: getPendingUsers(),
+        queue_summary: getQueueSummary(),
         timestamp: new Date().toISOString()
     });
 });
@@ -391,7 +407,7 @@ setInterval(() => {
     const pending_users = getPendingUsers();
     console.log("[HEARTBEAT] " + new Date().toISOString() +
         " | Pending Users: " + pending_users.length +
-        (pending_users.length ? " => " + pending_users.join(",") : ""));
+        (pending_users.length ? " => " + JSON.stringify(getQueueSummary()) : ""));
 }, 30000);
 
 // ==================== ERROR HANDLING ====================
@@ -429,10 +445,15 @@ function startHTTP() {
 function printBanner(protocol) {
     const sep = "=========================================================================";
     console.log("\n" + sep);
-    console.log("WEBHOOK SERVER v4.4 — SL_RAW SUPPORT (User-wise + Broadcast)");
+    console.log("WEBHOOK SERVER v4.5 — QUEUE-BASED + SL_RAW SUPPORT");
     console.log(sep);
     console.log("Protocol : " + protocol);
     console.log("Port     : " + PORT);
+    console.log("");
+    console.log("FIX v4.5:");
+    console.log("  - Signal QUEUE per user — multiple alerts same second pe miss nahi honge");
+    console.log("  - FIFO order mein signals deliver honge");
+    console.log("  - Per-user unique signal IDs");
     console.log("");
     console.log("TradingView BUY alert  → sl_raw = {{low}}");
     console.log("TradingView SELL alert → sl_raw = {{high}}");
