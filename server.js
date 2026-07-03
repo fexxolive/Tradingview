@@ -1,8 +1,13 @@
 //+------------------------------------------------------------------+
-//| WEBHOOK SERVER - v4.5 QUEUE-BASED + SL_RAW
+//| WEBHOOK SERVER - v4.6 QUEUE-BASED + SL_RAW + WINDOWS SUPPORT
 //| TradingView + MT5 EA Integration | Token in Query Parameter
 //| FIX v4.5: Signal QUEUE per user — multiple alerts same second pe
 //|           koi signal miss/overwrite nahi hoga
+//| FIX v4.6: /get_windows endpoint added + WINDOWS_UPDATE event
+//|           handling — Pine scripts ka hourly window-schedule alert
+//|           ab STORE hota hai aur EA usse poll karke fetch kar sakta
+//|           hai. Pehle ye missing tha, isliye EA kabhi live windows
+//|           populate nahi kar pata tha (silent dead system).
 //| PRESERVED: sl_raw field — TradingView sends {{low}} or {{high}}
 //|            EA calculates final SL using wickPercent + slBuffer inputs
 //+------------------------------------------------------------------+
@@ -18,6 +23,10 @@ const HOST = "0.0.0.0";
 const PORT = process.env.PORT || 8443;
 const SSL_CERT_PATH = process.env.SSL_CERT_PATH || "cert.pem";
 const SSL_KEY_PATH = process.env.SSL_KEY_PATH || "key.pem";
+
+// Windows are considered "stale" if not refreshed by any Pine script
+// alert for longer than this — helps /health and /status flag a dead feed.
+const WINDOWS_STALE_MS = 2 * 60 * 60 * 1000; // 2 hours
 
 // ==================== MIDDLEWARE ====================
 app.use(express.json({ limit: '10mb' }));
@@ -51,6 +60,83 @@ const signal_queue_by_user = Object.create(null); // { "user_Asheen1": [signal1,
 const signal_history = [];
 const MAX_HISTORY = 50;
 const MAX_QUEUE_PER_USER = 20; // safety cap
+
+// ==================== WINDOWS STORAGE (NEW in v4.6) ====================
+// Pine scripts (Group A / Group B) har hour "WINDOWS_UPDATE" event bhejte
+// hain jisme us group ke qualifying time-windows (numeric, full-day)
+// hote hain. Ye yahan group-wise store hote hain, aur EA GET /get_windows
+// se poll karke fetch karta hai. Shape EA ke ParseWindowsJson() se match:
+//   {"windows":[{"start_h":X,"start_m":Y,"end_h":Z,"end_m":W,"winrate":P}, ...]}
+
+const windowsByGroup = {
+    A: { windows: [], active_windows: "", symbol: "", timeframe: "", min_accuracy: "", updatedAt: null },
+    B: { windows: [], active_windows: "", symbol: "", timeframe: "", min_accuracy: "", updatedAt: null }
+};
+
+function isValidGroup(g) {
+    return g === "A" || g === "B";
+}
+
+function sanitizeWindowsArray(arr) {
+    // Defensive re-validation of incoming windows payload before storing.
+    if (!Array.isArray(arr)) return [];
+    return arr
+        .filter(w => w && typeof w === "object")
+        .map(w => ({
+            start_h: Number(w.start_h),
+            start_m: Number(w.start_m),
+            end_h: Number(w.end_h),
+            end_m: Number(w.end_m),
+            winrate: Number(w.winrate)
+        }))
+        .filter(w =>
+            Number.isFinite(w.start_h) && w.start_h >= 0 && w.start_h <= 23 &&
+            Number.isFinite(w.start_m) &&
+            Number.isFinite(w.end_h) && w.end_h >= 0 && w.end_h <= 23 &&
+            Number.isFinite(w.end_m) &&
+            Number.isFinite(w.winrate)
+        );
+}
+
+function storeWindowsUpdate(body) {
+    const group = sanitize(body.group || ""); // sanitize() uppercases + trims
+    if (!isValidGroup(group)) {
+        console.log("  WINDOWS_UPDATE ignored — invalid/missing group: " + body.group);
+        return { ok: false, message: "group must be 'A' or 'B'" };
+    }
+
+    const cleanWindows = sanitizeWindowsArray(body.windows);
+
+    windowsByGroup[group] = {
+        windows: cleanWindows,
+        active_windows: typeof body.active_windows === "string" ? body.active_windows : "",
+        symbol: typeof body.symbol === "string" ? body.symbol : "",
+        timeframe: typeof body.timeframe === "string" ? body.timeframe : "",
+        min_accuracy: typeof body.min_accuracy === "string" ? body.min_accuracy : "",
+        updatedAt: new Date().toISOString()
+    };
+
+    console.log("  WINDOWS_UPDATE stored | Group " + group + " | " +
+        cleanWindows.length + " window(s) | symbol=" + windowsByGroup[group].symbol +
+        " | active=" + (windowsByGroup[group].active_windows || "none right now"));
+
+    return { ok: true, group, count: cleanWindows.length };
+}
+
+function windowsFeedStatus() {
+    const now = Date.now();
+    const status = {};
+    for (const g of ["A", "B"]) {
+        const entry = windowsByGroup[g];
+        const updatedAtMs = entry.updatedAt ? new Date(entry.updatedAt).getTime() : null;
+        status[g] = {
+            count: entry.windows.length,
+            updatedAt: entry.updatedAt,
+            stale: updatedAtMs === null ? true : (now - updatedAtMs) > WINDOWS_STALE_MS
+        };
+    }
+    return status;
+}
 
 // ==================== UTILITY FUNCTIONS ====================
 
@@ -146,6 +232,23 @@ function buildSignalResponse(signal_to_send, queue_remaining) {
     };
 }
 
+// ==================== HELPER: Build windows response ====================
+
+function buildWindowsResponse(group) {
+    const entry = windowsByGroup[group];
+    return {
+        status: "ok",
+        group: group,
+        symbol: entry.symbol,
+        timeframe: entry.timeframe,
+        min_accuracy: entry.min_accuracy,
+        windows: entry.windows,              // ✅ numeric full-day array — EA parser consumes this
+        active_windows: entry.active_windows, // human-readable, debug only
+        updatedAt: entry.updatedAt,
+        timestamp: new Date().toISOString()
+    };
+}
+
 // ==================== GET /get_signal ====================
 
 app.get("/get_signal", (req, res) => {
@@ -180,6 +283,36 @@ app.get("/get_signal", (req, res) => {
     }
 
     return res.status(200).json({ status: "no_signal", signal: 0, symbol: "", id: "" });
+});
+
+// ==================== GET /get_windows (NEW in v4.6) ====================
+// EA calls this once per InpPollIntervalSec (per group) to fetch the
+// latest qualifying time-windows produced by the Pine "WINDOWS_UPDATE"
+// hourly alert. Response shape matches EA's ParseWindowsJson() exactly.
+
+app.get("/get_windows", (req, res) => {
+    console.log("  GET /get_windows endpoint called");
+
+    if (!validateToken(req)) {
+        return res.status(401).json({
+            status: "unauthorized",
+            message: "Invalid or missing token in URL",
+            example: "/get_windows?token=YOUR_TOKEN_HERE&group=A",
+            timestamp: new Date().toISOString()
+        });
+    }
+
+    const group = sanitize(req.query.group || "");
+    if (!isValidGroup(group)) {
+        return res.status(400).json({
+            status: "bad_request",
+            message: "group query param must be 'A' or 'B'",
+            example: "/get_windows?token=YOUR_TOKEN_HERE&group=A",
+            timestamp: new Date().toISOString()
+        });
+    }
+
+    return res.status(200).json(buildWindowsResponse(group));
 });
 
 // ==================== POST /webhook ====================
@@ -307,6 +440,34 @@ app.post("/webhook", (req, res) => {
         });
     }
 
+    // ========== WINDOWS_UPDATE from TradingView (NEW in v4.6) ==========
+    // Sent hourly by both Group A and Group B Pine scripts. No trade
+    // signal — just the day's qualifying time-window schedule. Stored
+    // in windowsByGroup so the EA can pull it via GET /get_windows.
+    if (event_type === "WINDOWS_UPDATE") {
+        const token = body.token || "";
+        if (token !== SECRET_TOKEN) {
+            return res.status(401).json({ status: "unauthorized", message: "Invalid token" });
+        }
+
+        const result = storeWindowsUpdate(body);
+        if (!result.ok) {
+            return res.status(400).json({
+                status: "bad_request",
+                message: result.message,
+                timestamp: new Date().toISOString()
+            });
+        }
+
+        return res.status(200).json({
+            status: "ok",
+            message: "Windows update stored",
+            group: result.group,
+            windows_count: result.count,
+            timestamp: new Date().toISOString()
+        });
+    }
+
     // ========== PING ==========
     if (event_type === "PING") {
         return res.status(200).json({ status: "pong", timestamp: new Date().toISOString() });
@@ -315,7 +476,7 @@ app.post("/webhook", (req, res) => {
     return res.status(200).json({
         status: "ignored",
         message: "Unknown event: " + event_type,
-        available_events: ["GET_SIGNAL", "ALERT", "PING"],
+        available_events: ["GET_SIGNAL", "ALERT", "WINDOWS_UPDATE", "PING"],
         timestamp: new Date().toISOString()
     });
 });
@@ -351,7 +512,8 @@ app.get("/health", (req, res) => {
         uptime: process.uptime(),
         timestamp: new Date().toISOString(),
         pending_users: getPendingUsers().length,
-        queue_summary: getQueueSummary()
+        queue_summary: getQueueSummary(),
+        windows_feed: windowsFeedStatus()
     });
 });
 
@@ -366,7 +528,9 @@ app.get("/status", (req, res) => {
         signal_queue_by_user: signal_queue_by_user,
         recent_history: recentHistory,
         total_signals_processed: signal_history.length,
-        server_version: "4.5-queue-sl-raw"
+        windows_by_group: windowsByGroup,
+        windows_feed_status: windowsFeedStatus(),
+        server_version: "4.6-queue-sl-raw-windows"
     });
 });
 
@@ -374,12 +538,13 @@ app.get("/", (req, res) => {
     const hasSSL = fs.existsSync(SSL_CERT_PATH) && fs.existsSync(SSL_KEY_PATH);
     res.status(200).json({
         status: "running",
-        version: "4.5-queue-sl-raw",
+        version: "4.6-queue-sl-raw-windows",
         protocol: hasSSL ? "HTTPS" : "HTTP",
         endpoints: {
             "GET /get_signal?token=TOKEN&user_id=user_Asheen": "Primary MT5 signal endpoint",
             "GET /signal?token=TOKEN&user_id=user_Asheen": "Alternative signal endpoint",
-            "POST /webhook": "TradingView alerts",
+            "GET /get_windows?token=TOKEN&group=A|B": "EA polls this for live time-windows",
+            "POST /webhook": "TradingView alerts (ALERT, WINDOWS_UPDATE, PING, GET_SIGNAL)",
             "GET /health": "Health check",
             "GET /status": "Detailed status"
         },
@@ -387,8 +552,20 @@ app.get("/", (req, res) => {
             BUY:  { event: "ALERT", symbol: "XAUUSD", action: "BUY",  price: "{{open}}", sl_raw: "{{low}}",  timeframe: "{{interval}}", user_ids: ["user_Asheen3", "user_Asheen4"], token: "YOUR_TOKEN" },
             SELL: { event: "ALERT", symbol: "XAUUSD", action: "SELL", price: "{{open}}", sl_raw: "{{high}}", timeframe: "{{interval}}", user_ids: ["user_Asheen3", "user_Asheen4"], token: "YOUR_TOKEN" }
         },
+        tradingview_windows_update_format: {
+            event: "WINDOWS_UPDATE",
+            group: "A",
+            symbol: "XAUUSD",
+            timeframe: "5",
+            min_accuracy: "75%",
+            windows: [{ start_h: 9, start_m: 30, end_h: 13, end_m: 30, winrate: 78.3 }],
+            active_windows: "9:30-13:30 IST (78.3%)",
+            user_ids: ["user_Tradingview7"],
+            token: "YOUR_TOKEN"
+        },
         pending_users: getPendingUsers(),
         queue_summary: getQueueSummary(),
+        windows_feed: windowsFeedStatus(),
         timestamp: new Date().toISOString()
     });
 });
@@ -405,9 +582,12 @@ app.use((req, res) => {
 // ==================== HEARTBEAT ====================
 setInterval(() => {
     const pending_users = getPendingUsers();
+    const wStatus = windowsFeedStatus();
     console.log("[HEARTBEAT] " + new Date().toISOString() +
         " | Pending Users: " + pending_users.length +
-        (pending_users.length ? " => " + JSON.stringify(getQueueSummary()) : ""));
+        (pending_users.length ? " => " + JSON.stringify(getQueueSummary()) : "") +
+        " | Windows A: " + wStatus.A.count + (wStatus.A.stale ? " (STALE)" : "") +
+        " | Windows B: " + wStatus.B.count + (wStatus.B.stale ? " (STALE)" : ""));
 }, 30000);
 
 // ==================== ERROR HANDLING ====================
@@ -445,7 +625,7 @@ function startHTTP() {
 function printBanner(protocol) {
     const sep = "=========================================================================";
     console.log("\n" + sep);
-    console.log("WEBHOOK SERVER v4.5 — QUEUE-BASED + SL_RAW SUPPORT");
+    console.log("WEBHOOK SERVER v4.6 — QUEUE-BASED + SL_RAW + WINDOWS SUPPORT");
     console.log(sep);
     console.log("Protocol : " + protocol);
     console.log("Port     : " + PORT);
@@ -454,6 +634,11 @@ function printBanner(protocol) {
     console.log("  - Signal QUEUE per user — multiple alerts same second pe miss nahi honge");
     console.log("  - FIFO order mein signals deliver honge");
     console.log("  - Per-user unique signal IDs");
+    console.log("");
+    console.log("FIX v4.6 (NEW):");
+    console.log("  - GET /get_windows?token=TOKEN&group=A|B endpoint added");
+    console.log("  - POST /webhook now handles event:'WINDOWS_UPDATE' from Pine scripts");
+    console.log("  - EA ka window poll ab actually kaam karega (pehle 404 milta tha)");
     console.log("");
     console.log("TradingView BUY alert  → sl_raw = {{low}}");
     console.log("TradingView SELL alert → sl_raw = {{high}}");
